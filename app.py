@@ -92,20 +92,67 @@ ATTACHMENT_TIMEOUT = 15
 MAX_REPLY_CHARS = 1000
 
 # Image Generation (Cloudflare Workers AI - FLUX.1 schnell)
-CLOUDFLARE_ACCOUNT_ID = os.getenv("CLOUDFLARE_ACCOUNT_ID", "").strip()
+_CF_ACCOUNT_ID_RAW = os.getenv("CLOUDFLARE_ACCOUNT_ID", "")
+if _CF_ACCOUNT_ID_RAW and re.fullmatch(r"[a-fA-F0-9]{32}", _CF_ACCOUNT_ID_RAW):
+    CLOUDFLARE_ACCOUNT_ID = _CF_ACCOUNT_ID_RAW
+elif _CF_ACCOUNT_ID_RAW:
+    print(
+        "⚠️ CLOUDFLARE_ACCOUNT_ID tidak valid (harus 32 karakter heksadesimal). "
+        "Fitur !gambar dinonaktifkan sampai diperbaiki."
+    )
+    CLOUDFLARE_ACCOUNT_ID = ""
+else:
+    CLOUDFLARE_ACCOUNT_ID = ""
+
 CLOUDFLARE_API_TOKEN = os.getenv("CLOUDFLARE_API_TOKEN", "").strip()
 CF_IMAGE_MODEL = os.getenv(
     "CF_IMAGE_MODEL",
     "@cf/black-forest-labs/flux-1-schnell"
 ).strip()
-try:
-    CF_IMAGE_STEPS = max(1, min(8, int(os.getenv("CF_IMAGE_STEPS", "4"))))
-except (ValueError, TypeError):
+
+_CF_STEPS_RAW = os.getenv("CF_IMAGE_STEPS", "").strip()
+if not _CF_STEPS_RAW:
     CF_IMAGE_STEPS = 4
+else:
+    try:
+        _parsed_steps = int(_CF_STEPS_RAW)
+        if 1 <= _parsed_steps <= 8:
+            CF_IMAGE_STEPS = _parsed_steps
+        else:
+            print(
+                "⚠️ CF_IMAGE_STEPS di luar rentang 1–8. "
+                "Menggunakan default 4."
+            )
+            CF_IMAGE_STEPS = 4
+    except (ValueError, TypeError):
+        print(
+            "⚠️ CF_IMAGE_STEPS tidak valid (harus angka bulat 1–8). "
+            "Menggunakan default 4."
+        )
+        CF_IMAGE_STEPS = 4
+
 try:
     IMAGE_GEN_COOLDOWN = max(0, int(os.getenv("IMAGE_GEN_COOLDOWN", "15")))
 except (ValueError, TypeError):
     IMAGE_GEN_COOLDOWN = 15
+
+try:
+    CF_IMAGE_MAX_BYTES = max(
+        512 * 1024,
+        min(20 * 1024 * 1024, int(os.getenv("CF_IMAGE_MAX_BYTES", str(8 * 1024 * 1024))))
+    )
+except (ValueError, TypeError):
+    CF_IMAGE_MAX_BYTES = 8 * 1024 * 1024
+
+CF_IMAGE_ALLOWED_MIMES = {
+    "image/png": "png",
+    "image/jpeg": "jpg",
+    "image/webp": "webp",
+}
+CF_IMAGE_CHUNK_BYTES = 64 * 1024
+IMAGE_GEN_429_COOLDOWN = 60
+IMAGE_GEN_429_MAX_COOLDOWN = 300
+IMAGE_GEN_ERROR_COOLDOWN = 15
 IMAGE_GEN_TIMEOUT = 60
 IMAGE_GEN_MAX_PROMPT = 600
 
@@ -1548,6 +1595,48 @@ class ForgetConfirmView(discord.ui.View):
         self.stop()
 
 
+def _baca_respons_terbatas(resp, batas_bytes):
+
+    cl_header = (resp.headers.get("Content-Length") or "").strip()
+    if cl_header:
+        try:
+            cl_val = int(cl_header)
+            if cl_val > batas_bytes:
+                return None, "too_large"
+        except (ValueError, TypeError):
+            # Abaikan Content-Length yang tidak valid dan tetap batasi pembacaan aktual.
+            pass
+
+    chunks = []
+    total = 0
+    while True:
+        chunk = resp.read(CF_IMAGE_CHUNK_BYTES)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > batas_bytes:
+            return None, "too_large"
+        chunks.append(chunk)
+
+    return b"".join(chunks), None
+
+
+def _parse_retry_after(headers):
+
+    if not headers:
+        return None
+    raw = (headers.get("Retry-After") or "").strip()
+    if not raw:
+        return None
+    try:
+        val = int(float(raw))
+        if val > 0:
+            return min(val, IMAGE_GEN_429_MAX_COOLDOWN)
+    except (ValueError, TypeError):
+        pass
+    return None
+
+
 def _panggil_cloudflare_gambar_sync(prompt):
 
     url = (
@@ -1572,11 +1661,22 @@ def _panggil_cloudflare_gambar_sync(prompt):
 
     try:
         with urllib.request.urlopen(req, timeout=IMAGE_GEN_TIMEOUT) as resp:
-            content_type = (resp.headers.get("Content-Type") or "").lower()
-            raw = resp.read()
+            content_type = (resp.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            if content_type.startswith("image/"):
+                batas_baca = CF_IMAGE_MAX_BYTES
+            else:
+                # Base64 JSON mengembang ~4/3 dari ukuran biner asli.
+                batas_baca = int(CF_IMAGE_MAX_BYTES * 4 / 3) + 65536
+            raw, read_err = _baca_respons_terbatas(resp, batas_baca)
+            if read_err:
+                return None, None, read_err, None
     except urllib.error.HTTPError as e:
         code = getattr(e, "code", 0)
-        return None, None, f"http_{code}"
+        retry_after = _parse_retry_after(getattr(e, "headers", None)) if code == 429 else None
+        return None, None, f"http_{code}", retry_after
+    except TimeoutError:
+        print("❌ CF IMAGE ERROR: TimeoutError")
+        return None, None, "timeout", None
     except Exception as e:
         err_msg = str(e)
         if CLOUDFLARE_API_TOKEN:
@@ -1584,24 +1684,44 @@ def _panggil_cloudflare_gambar_sync(prompt):
         if CLOUDFLARE_ACCOUNT_ID:
             err_msg = err_msg.replace(CLOUDFLARE_ACCOUNT_ID, "[REDACTED]")
         print(f"❌ CF IMAGE ERROR: {type(e).__name__}: {err_msg}")
-        return None, None, "network"
+        return None, None, "network", None
 
     if content_type.startswith("image/"):
-        ext = "png" if "png" in content_type else "jpg"
-        return raw, ext, None
+        if len(raw) > CF_IMAGE_MAX_BYTES:
+            return None, None, "too_large", None
+        detected = deteksi_mime_dari_bytes(raw)
+        if detected not in CF_IMAGE_ALLOWED_MIMES:
+            print("❌ CF IMAGE ERROR: unsupported_format (binary)")
+            return None, None, "unsupported_format", None
+        if content_type in CF_IMAGE_ALLOWED_MIMES and content_type != detected:
+            print("❌ CF IMAGE ERROR: mime_mismatch (binary)")
+            return None, None, "unsupported_format", None
+        ext = CF_IMAGE_ALLOWED_MIMES[detected]
+        return raw, ext, None, None
 
     try:
         data = json.loads(raw.decode("utf-8"))
         b64 = (data.get("result") or {}).get("image")
-        if not b64:
-            return None, None, "empty"
-        img_bytes = base64.b64decode(b64)
-        detected = deteksi_mime_dari_bytes(img_bytes)
-        ext = "png" if detected == "image/png" else "jpg"
-        return img_bytes, ext, None
+        if not isinstance(b64, str) or not b64.strip():
+            return None, None, "empty", None
+        img_bytes = base64.b64decode(b64.strip(), validate=True)
     except Exception as e:
         print(f"❌ CF IMAGE PARSE ERROR: {type(e).__name__}")
-        return None, None, "parse"
+        return None, None, "parse", None
+
+    if not img_bytes:
+        return None, None, "empty", None
+
+    if len(img_bytes) > CF_IMAGE_MAX_BYTES:
+        return None, None, "too_large", None
+
+    detected = deteksi_mime_dari_bytes(img_bytes)
+    if detected not in CF_IMAGE_ALLOWED_MIMES:
+        print("❌ CF IMAGE ERROR: unsupported_format (base64)")
+        return None, None, "unsupported_format", None
+
+    ext = CF_IMAGE_ALLOWED_MIMES[detected]
+    return img_bytes, ext, None, None
 
 
 async def perintah_gambar(msg, prompt=""):
@@ -1609,7 +1729,7 @@ async def perintah_gambar(msg, prompt=""):
     if not CLOUDFLARE_ACCOUNT_ID or not CLOUDFLARE_API_TOKEN:
         await msg.reply(
             "🎨 Fitur bikin gambar belum aktif karena "
-            "`CLOUDFLARE_ACCOUNT_ID` atau `CLOUDFLARE_API_TOKEN` belum diatur."
+            "`CLOUDFLARE_ACCOUNT_ID` atau `CLOUDFLARE_API_TOKEN` belum diatur atau tidak valid."
         )
         return
 
@@ -1641,37 +1761,100 @@ async def perintah_gambar(msg, prompt=""):
     image_gen_cooldowns[user_id] = now + IMAGE_GEN_COOLDOWN
 
     async with msg.channel.typing():
-        img_bytes, ext, err = await asyncio.to_thread(
+        img_bytes, ext, err, retry_after = await asyncio.to_thread(
             _panggil_cloudflare_gambar_sync,
             prompt
         )
 
     if err or not img_bytes:
-        image_gen_cooldowns.pop(user_id, None)
         if err == "http_429":
+            durasi_429 = retry_after if retry_after is not None else IMAGE_GEN_429_COOLDOWN
+            durasi_429 = max(IMAGE_GEN_COOLDOWN, min(durasi_429, IMAGE_GEN_429_MAX_COOLDOWN))
+            image_gen_cooldowns[user_id] = time.monotonic() + durasi_429
             await msg.reply(
-                "Kuota gambar gratis Cloudflare hari ini lagi penuh atau kena limit 😅 "
-                "Coba lagi nanti ya!"
+                f"Kuota gambar gratis Cloudflare lagi kena limit 😅 "
+                f"Tunggu sekitar **{durasi_429} detik** lagi ya!"
             )
         elif err in ("http_401", "http_403"):
+            image_gen_cooldowns[user_id] = max(
+                image_gen_cooldowns.get(user_id, 0.0),
+                time.monotonic() + IMAGE_GEN_ERROR_COOLDOWN
+            )
             await msg.reply(
                 "Token Cloudflare ditolak (`401`/`403`). Cek `CLOUDFLARE_API_TOKEN` dan izin **Workers AI** ya."
             )
+        elif err == "too_large":
+            image_gen_cooldowns[user_id] = max(
+                image_gen_cooldowns.get(user_id, 0.0),
+                time.monotonic() + IMAGE_GEN_ERROR_COOLDOWN
+            )
+            max_mb = CF_IMAGE_MAX_BYTES / (1024 * 1024)
+            await msg.reply(
+                f"Ukuran gambar hasil terlalu besar (maks {max_mb:.0f} MB). Coba prompt yang lebih sederhana ya!"
+            )
+        elif err == "unsupported_format":
+            image_gen_cooldowns[user_id] = max(
+                image_gen_cooldowns.get(user_id, 0.0),
+                time.monotonic() + IMAGE_GEN_ERROR_COOLDOWN
+            )
+            await msg.reply(
+                "Format gambar yang dihasilkan tidak didukung (hanya PNG, JPEG, atau WEBP)."
+            )
+        elif err in ("http_500", "http_502", "http_503", "http_504", "timeout", "network"):
+            image_gen_cooldowns[user_id] = max(
+                image_gen_cooldowns.get(user_id, 0.0),
+                time.monotonic() + IMAGE_GEN_ERROR_COOLDOWN
+            )
+            await msg.reply(
+                "Layanan gambar Cloudflare lagi gangguan atau timeout 😭 Coba lagi sebentar ya!"
+            )
         else:
+            image_gen_cooldowns[user_id] = max(
+                image_gen_cooldowns.get(user_id, 0.0),
+                time.monotonic() + IMAGE_GEN_ERROR_COOLDOWN
+            )
             await msg.reply(
                 "Waduh, gagal bikin gambar sekarang 😭 Coba ulang beberapa saat lagi ya!"
             )
         return
 
-    file_gambar = discord.File(
-        io.BytesIO(img_bytes),
-        filename=f"dev_image.{ext}"
-    )
-    await msg.reply(
-        f"Nih gambar buat lo: *{prompt[:180]}*",
-        file=file_gambar,
-        allowed_mentions=discord.AllowedMentions.none()
-    )
+    buf = io.BytesIO(img_bytes)
+    try:
+        file_gambar = discord.File(
+            buf,
+            filename=f"dev_image.{ext}"
+        )
+        await msg.reply(
+            f"Nih gambar buat lo: *{prompt[:180]}*",
+            file=file_gambar,
+            allowed_mentions=discord.AllowedMentions.none()
+        )
+    except discord.Forbidden:
+        print("❌ DISCORD FORBIDDEN: Bot tidak punya izin Attach Files.")
+        try:
+            await msg.reply(
+                "Gue nggak punya izin **Attach Files** di channel ini buat ngirim gambar. "
+                "Minta admin aktifin izinnya ya!"
+            )
+        except Exception:
+            pass
+    except discord.HTTPException as e:
+        status = getattr(e, "status", 0)
+        msg_low = str(e).lower()
+        print(f"❌ DISCORD HTTP ERROR ({status}): gagal kirim attachment gambar.")
+        try:
+            if status == 413 or "too large" in msg_low or "payload" in msg_low:
+                await msg.reply(
+                    "Ukuran gambar melebihi batas upload Discord di channel ini."
+                )
+            else:
+                await msg.reply(
+                    "Gagal ngirim gambar ke Discord. Coba ulang sebentar lagi ya!"
+                )
+        except Exception:
+            pass
+    finally:
+        buf.close()
 
 
 async def perintah_memory(msg):
