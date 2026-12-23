@@ -1,5 +1,6 @@
 import atexit
 import base64
+from collections import OrderedDict
 from contextlib import closing
 import io
 import os
@@ -83,9 +84,10 @@ EXT_TO_IMAGE_MIME = {
     ".heic": "image/heic",
     ".heif": "image/heif",
 }
-MAX_IMAGES_PER_REQUEST = 4
-MAX_IMAGE_BYTES = 5 * 1024 * 1024
-MAX_TOTAL_IMAGE_BYTES = 15 * 1024 * 1024
+MAX_CACHED_CHANNELS = 12
+MAX_IMAGES_PER_REQUEST = 2
+MAX_IMAGE_BYTES = 3 * 1024 * 1024
+MAX_TOTAL_IMAGE_BYTES = 6 * 1024 * 1024
 ATTACHMENT_TIMEOUT = 15
 
 # Reply-aware limits
@@ -139,10 +141,10 @@ except (ValueError, TypeError):
 try:
     CF_IMAGE_MAX_BYTES = max(
         512 * 1024,
-        min(20 * 1024 * 1024, int(os.getenv("CF_IMAGE_MAX_BYTES", str(8 * 1024 * 1024))))
+        min(20 * 1024 * 1024, int(os.getenv("CF_IMAGE_MAX_BYTES", str(4 * 1024 * 1024))))
     )
 except (ValueError, TypeError):
-    CF_IMAGE_MAX_BYTES = 8 * 1024 * 1024
+    CF_IMAGE_MAX_BYTES = 4 * 1024 * 1024
 
 CF_IMAGE_ALLOWED_MIMES = {
     "image/png": "png",
@@ -1069,6 +1071,7 @@ async def backup_loop():
 
         await asyncio.sleep(BACKUP_INTERVAL)
 
+        _bersihkan_state_ram()
         await asyncio.to_thread(buat_backup)
 
 
@@ -1151,10 +1154,61 @@ intents.message_content = True
 
 bot = discord.Client(intents=intents)
 
-history = {}
+history = OrderedDict()
 locks = {}
 pending_forget_all = {}  # {user_id: expiry monotonic timestamp}
 image_gen_cooldowns = {}  # {user_id: expiry monotonic timestamp}
+
+_media_semaphore = None
+_media_semaphore_loop = None
+
+
+def _get_media_semaphore():
+
+    global _media_semaphore, _media_semaphore_loop
+    loop = asyncio.get_running_loop()
+    if _media_semaphore is None or _media_semaphore_loop is not loop:
+        _media_semaphore = asyncio.Semaphore(1)
+        _media_semaphore_loop = loop
+    return _media_semaphore
+
+
+def _simpan_history_cache(channel_id, h):
+
+    history[channel_id] = h
+    history.move_to_end(channel_id)
+
+    while len(history) > MAX_CACHED_CHANNELS:
+        evict_id = None
+        for cid in list(history.keys()):
+            if cid == channel_id:
+                continue
+            lock_obj = locks.get(cid)
+            if lock_obj is not None and lock_obj.locked():
+                continue
+            evict_id = cid
+            break
+        if evict_id is None:
+            break
+        history.pop(evict_id, None)
+
+
+def _bersihkan_state_ram():
+
+    now = time.monotonic()
+
+    for uid in [u for u, exp in pending_forget_all.items() if now >= exp]:
+        pending_forget_all.pop(uid, None)
+
+    for uid in [u for u, exp in image_gen_cooldowns.items() if now >= exp]:
+        image_gen_cooldowns.pop(uid, None)
+
+    for cid in list(locks.keys()):
+        if cid in history:
+            continue
+        lock_obj = locks.get(cid)
+        if lock_obj is not None and not lock_obj.locked():
+            locks.pop(cid, None)
 
 
 # ==========================================
@@ -1418,13 +1472,13 @@ async def proses_attachment_gambar(
         if ukuran_awal > MAX_IMAGE_BYTES:
             peringatan.append(
                 f"`{nama}` terlalu besar ({ukuran_awal / (1024 * 1024):.1f} MB). "
-                "Maksimal 5 MB per gambar."
+                f"Maksimal {MAX_IMAGE_BYTES // (1024 * 1024)} MB per gambar."
             )
             continue
 
         if total_bytes + ukuran_awal > MAX_TOTAL_IMAGE_BYTES:
             peringatan.append(
-                f"`{nama}` dilewati karena total ukuran gambar melebihi batas 15 MB."
+                f"`{nama}` dilewati karena total ukuran gambar melebihi batas {MAX_TOTAL_IMAGE_BYTES // (1024 * 1024)} MB."
             )
             continue
 
@@ -1447,13 +1501,13 @@ async def proses_attachment_gambar(
         if len(raw) > MAX_IMAGE_BYTES:
             peringatan.append(
                 f"`{nama}` terlalu besar ({len(raw) / (1024 * 1024):.1f} MB). "
-                "Maksimal 5 MB per gambar."
+                f"Maksimal {MAX_IMAGE_BYTES // (1024 * 1024)} MB per gambar."
             )
             continue
 
         if total_bytes + len(raw) > MAX_TOTAL_IMAGE_BYTES:
             peringatan.append(
-                f"`{nama}` dilewati karena total ukuran gambar melebihi batas 15 MB."
+                f"`{nama}` dilewati karena total ukuran gambar melebihi batas {MAX_TOTAL_IMAGE_BYTES // (1024 * 1024)} MB."
             )
             continue
 
@@ -1760,11 +1814,53 @@ async def perintah_gambar(msg, prompt=""):
 
     image_gen_cooldowns[user_id] = now + IMAGE_GEN_COOLDOWN
 
-    async with msg.channel.typing():
-        img_bytes, ext, err, retry_after = await asyncio.to_thread(
-            _panggil_cloudflare_gambar_sync,
-            prompt
-        )
+    async with _get_media_semaphore():
+        async with msg.channel.typing():
+            img_bytes, ext, err, retry_after = await asyncio.to_thread(
+                _panggil_cloudflare_gambar_sync,
+                prompt
+            )
+
+        if not err and img_bytes:
+            buf = io.BytesIO(img_bytes)
+            try:
+                file_gambar = discord.File(
+                    buf,
+                    filename=f"dev_image.{ext}"
+                )
+                await msg.reply(
+                    f"Nih gambar buat lo: *{prompt[:180]}*",
+                    file=file_gambar,
+                    allowed_mentions=discord.AllowedMentions.none()
+                )
+            except discord.Forbidden:
+                print("❌ DISCORD FORBIDDEN: Bot tidak punya izin Attach Files.")
+                try:
+                    await msg.reply(
+                        "Gue nggak punya izin **Attach Files** di channel ini buat ngirim gambar. "
+                        "Minta admin aktifin izinnya ya!"
+                    )
+                except Exception:
+                    pass
+            except discord.HTTPException as e:
+                status = getattr(e, "status", 0)
+                msg_low = str(e).lower()
+                print(f"❌ DISCORD HTTP ERROR ({status}): gagal kirim attachment gambar.")
+                try:
+                    if status == 413 or "too large" in msg_low or "payload" in msg_low:
+                        await msg.reply(
+                            "Ukuran gambar melebihi batas upload Discord di channel ini."
+                        )
+                    else:
+                        await msg.reply(
+                            "Gagal ngirim gambar ke Discord. Coba ulang sebentar lagi ya!"
+                        )
+                except Exception:
+                    pass
+            finally:
+                buf.close()
+                del img_bytes
+            return
 
     if err or not img_bytes:
         if err == "http_429":
@@ -1818,43 +1914,7 @@ async def perintah_gambar(msg, prompt=""):
             )
         return
 
-    buf = io.BytesIO(img_bytes)
-    try:
-        file_gambar = discord.File(
-            buf,
-            filename=f"dev_image.{ext}"
-        )
-        await msg.reply(
-            f"Nih gambar buat lo: *{prompt[:180]}*",
-            file=file_gambar,
-            allowed_mentions=discord.AllowedMentions.none()
-        )
-    except discord.Forbidden:
-        print("❌ DISCORD FORBIDDEN: Bot tidak punya izin Attach Files.")
-        try:
-            await msg.reply(
-                "Gue nggak punya izin **Attach Files** di channel ini buat ngirim gambar. "
-                "Minta admin aktifin izinnya ya!"
-            )
-        except Exception:
-            pass
-    except discord.HTTPException as e:
-        status = getattr(e, "status", 0)
-        msg_low = str(e).lower()
-        print(f"❌ DISCORD HTTP ERROR ({status}): gagal kirim attachment gambar.")
-        try:
-            if status == 413 or "too large" in msg_low or "payload" in msg_low:
-                await msg.reply(
-                    "Ukuran gambar melebihi batas upload Discord di channel ini."
-                )
-            else:
-                await msg.reply(
-                    "Gagal ngirim gambar ke Discord. Coba ulang sebentar lagi ya!"
-                )
-        except Exception:
-            pass
-    finally:
-        buf.close()
+
 
 
 async def perintah_memory(msg):
@@ -2068,28 +2128,57 @@ async def on_message(msg):
         async with lock:
 
             if msg.channel.id not in history:
-                history[msg.channel.id] = await asyncio.to_thread(
+                h_loaded = await asyncio.to_thread(
                     ambil_history,
                     msg.channel.id
                 )
+                _simpan_history_cache(msg.channel.id, h_loaded)
+            else:
+                history.move_to_end(msg.channel.id)
 
             h = history[msg.channel.id]
-
-            # Proses attachment gambar dari pesan terbaru terlebih dahulu.
             seen_image_hashes = set()
-            image_parts, image_meta, image_warnings, total_bytes = (
-                await proses_attachment_gambar(
-                    attachments_baru,
-                    sisa_slot=MAX_IMAGES_PER_REQUEST,
-                    total_bytes_awal=0,
-                    sumber="pesan ini",
-                    seen_hashes=seen_image_hashes
-                )
-            )
-
-            # Baca konteks reply (teks + attachment gambar bila slot masih tersedia).
+            image_parts = []
+            image_meta = []
+            image_warnings = []
+            total_bytes = 0
             reply_ctx = await ambil_konteks_reply(msg)
             reply_text_block = ""
+
+            has_media_to_process = bool(attachments_baru) or bool(
+                reply_ctx is not None
+                and not reply_ctx["unavailable"]
+                and reply_ctx["attachments"]
+            )
+
+            if has_media_to_process:
+                async with _get_media_semaphore():
+                    image_parts, image_meta, image_warnings, total_bytes = (
+                        await proses_attachment_gambar(
+                            attachments_baru,
+                            sisa_slot=MAX_IMAGES_PER_REQUEST,
+                            total_bytes_awal=0,
+                            sumber="pesan ini",
+                            seen_hashes=seen_image_hashes
+                        )
+                    )
+
+                    if reply_ctx is not None and not reply_ctx["unavailable"]:
+                        reply_att = reply_ctx["attachments"]
+                        if reply_att:
+                            sisa_slot = max(0, MAX_IMAGES_PER_REQUEST - len(image_parts))
+                            r_parts, r_meta, r_warn, total_bytes = (
+                                await proses_attachment_gambar(
+                                    reply_att,
+                                    sisa_slot=sisa_slot,
+                                    total_bytes_awal=total_bytes,
+                                    sumber="pesan yang di-reply",
+                                    seen_hashes=seen_image_hashes
+                                )
+                            )
+                            image_parts.extend(r_parts)
+                            image_meta.extend(r_meta)
+                            image_warnings.extend(r_warn)
 
             if reply_ctx is not None:
                 if reply_ctx["unavailable"]:
@@ -2098,22 +2187,6 @@ async def on_message(msg):
                         "atau tidak dapat diakses.]"
                     )
                 else:
-                    reply_att = reply_ctx["attachments"]
-                    if reply_att:
-                        sisa_slot = max(0, MAX_IMAGES_PER_REQUEST - len(image_parts))
-                        r_parts, r_meta, r_warn, total_bytes = (
-                            await proses_attachment_gambar(
-                                reply_att,
-                                sisa_slot=sisa_slot,
-                                total_bytes_awal=total_bytes,
-                                sumber="pesan yang di-reply",
-                                seen_hashes=seen_image_hashes
-                            )
-                        )
-                        image_parts.extend(r_parts)
-                        image_meta.extend(r_meta)
-                        image_warnings.extend(r_warn)
-
                     isi_reply = reply_ctx["text"] or "(tidak ada teks)"
                     reply_text_block = (
                         f"\nMembalas pesan dari {reply_ctx['author']}: {isi_reply}"
@@ -2194,6 +2267,11 @@ tanyakan atau ikuti koreksi terbaru pengguna.
                 )
                 return
 
+            # Lepaskan referensi byte gambar segera setelah request selesai.
+            image_parts.clear()
+            request_parts.clear()
+            request_contents.clear()
+
             # Simpan hanya teks/metadata ringkas di history RAM dan SQLite.
             h.append(
                 types.Content(
@@ -2227,6 +2305,8 @@ tanyakan atau ikuti koreksi terbaru pengguna.
             # Batasi konteks RAM, bukan arsip database.
             if len(h) > MAX_HISTORY:
                 del h[:-MAX_HISTORY]
+            _simpan_history_cache(msg.channel.id, h)
+            _bersihkan_state_ram()
 
             # Lampirkan peringatan attachment jika ada file tertentu yang dilewati.
             teks_balasan = jawab
