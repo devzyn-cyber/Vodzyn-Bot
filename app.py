@@ -369,11 +369,22 @@ def cari_model():
 
         daftar = list(dict.fromkeys(daftar))
 
-        daftar.sort(key=lambda n: (
-            1 if "preview" in n.lower() else 0,
-            0 if "flash-lite" in n.lower() else 1,
-            n.lower()
-        ))
+        def _prioritas_model(nama):
+            low = nama.lower()
+            is_preview = 1 if "preview" in low else 0
+            if low == "gemini-3.5-flash-lite":
+                tier = 0
+            elif "flash-lite" in low:
+                tier = 1
+            elif "flash" in low:
+                tier = 2
+            else:
+                tier = 3
+            m = re.search(r"gemini-(\d+)(?:\.(\d+))?", low)
+            ver = (int(m.group(1)), int(m.group(2) or 0)) if m else (0, 0)
+            return (is_preview, tier, -ver[0], -ver[1], low)
+
+        daftar.sort(key=_prioritas_model)
 
         if daftar:
             print("✅ Model chat/vision ditemukan:")
@@ -386,7 +397,8 @@ def cari_model():
         print(f"⚠️ Model detection: {e}")
 
     return [
-        "gemini-2.5-flash-lite",
+        "gemini-3.5-flash-lite",
+        "gemini-3.6-flash",
         "gemini-3.1-flash-lite"
     ]
 
