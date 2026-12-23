@@ -13,7 +13,7 @@ import asyncio
 import sqlite3
 import shutil
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import discord
@@ -50,6 +50,22 @@ DB_PATH = Path(os.getenv(
 BACKUP_DIR = Path(os.getenv(
     "BACKUP_DIR", str(DATA_DIR / "backups")
 ))
+VOICE_STATE_PATH = Path(os.getenv(
+    "VOICE_STATE_PATH", str(DATA_DIR / "voice_state.json")
+))
+VOICE_CHECK_INTERVAL = 60
+
+JAKARTA_TZ = timezone(timedelta(hours=7))
+WEATHER_API_URL = (
+    "https://api.open-meteo.com/v1/forecast"
+    "?latitude=-6.2088&longitude=106.8456"
+    "&current=temperature_2m,relative_humidity_2m,apparent_temperature,weather_code,wind_speed_10m"
+    "&timezone=Asia%2FJakarta"
+)
+WEATHER_CACHE_TTL = 900  # 15 menit
+WEATHER_TIMEOUT = 6
+_weather_cache = {"ts": 0.0, "data": None}
+_weather_lock = threading.Lock()
 
 MAX_HISTORY = 20
 MAX_OUTPUT = 500
@@ -1151,6 +1167,7 @@ def jalankan_flask():
 
 intents = discord.Intents.default()
 intents.message_content = True
+intents.voice_states = True
 
 bot = discord.Client(intents=intents)
 
@@ -1917,6 +1934,281 @@ async def perintah_gambar(msg, prompt=""):
 
 
 
+def _muat_voice_state():
+
+    try:
+        if not VOICE_STATE_PATH.exists():
+            return {}
+        data = json.loads(VOICE_STATE_PATH.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return {}
+        hasil = {}
+        for k, v in data.items():
+            if str(k).isdigit() and str(v).isdigit():
+                hasil[str(k)] = int(v)
+        return hasil
+    except Exception:
+        return {}
+
+
+def _simpan_voice_state(state):
+
+    try:
+        VOICE_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        tmp = VOICE_STATE_PATH.with_suffix(".tmp")
+        tmp.write_text(json.dumps(state), encoding="utf-8")
+        os.replace(tmp, VOICE_STATE_PATH)
+    except Exception as e:
+        print(f"⚠️ VOICE STATE SAVE ERROR: {type(e).__name__}")
+
+
+def _set_voice_target(guild_id, channel_id):
+
+    state = _muat_voice_state()
+    if channel_id is None:
+        state.pop(str(guild_id), None)
+    else:
+        state[str(guild_id)] = int(channel_id)
+    _simpan_voice_state(state)
+
+
+async def _hubungkan_voice_ke_channel(guild, channel):
+
+    vc = getattr(guild, "voice_client", None)
+    if vc is not None and vc.is_connected():
+        if getattr(vc, "channel", None) is not None and vc.channel.id == channel.id:
+            return True, "already"
+        await vc.move_to(channel)
+        return True, "moved"
+
+    await channel.connect(timeout=15.0, reconnect=True, self_deaf=True)
+    return True, "connected"
+
+
+async def voice_watchdog_loop():
+
+    while True:
+        await asyncio.sleep(VOICE_CHECK_INTERVAL)
+        try:
+            if not bot.is_ready():
+                continue
+            state = _muat_voice_state()
+            for gid_str, cid in list(state.items()):
+                guild = bot.get_guild(int(gid_str))
+                if guild is None:
+                    continue
+                vc = getattr(guild, "voice_client", None)
+                if vc is not None and vc.is_connected():
+                    continue
+                channel = guild.get_channel(cid)
+                if channel is None:
+                    continue
+                try:
+                    await _hubungkan_voice_ke_channel(guild, channel)
+                    print(f"🔊 VOICE RECONNECTED: {channel.name} ({guild.name})")
+                except Exception as e:
+                    print(f"⚠️ VOICE RECONNECT ERROR: {type(e).__name__}")
+        except Exception as e:
+            print(f"⚠️ VOICE WATCHDOG ERROR: {type(e).__name__}")
+
+
+async def perintah_join(msg):
+
+    if msg.guild is None:
+        await msg.reply("Perintah `!join` cuma bisa dipakai di server ya, bukan di DM.")
+        return
+
+    voice_state = getattr(msg.author, "voice", None)
+    target = getattr(voice_state, "channel", None)
+    if target is None:
+        await msg.reply("Lo masuk dulu ke voice channel, baru ketik `!join` ya!")
+        return
+
+    try:
+        _, status = await _hubungkan_voice_ke_channel(msg.guild, target)
+    except discord.Forbidden:
+        await msg.reply("Gue nggak punya izin **Connect** ke voice channel itu.")
+        return
+    except (RuntimeError, ImportError) as e:
+        if "nacl" in str(e).lower():
+            await msg.reply("Library `PyNaCl` belum terpasang di hosting. Install dulu ya!")
+        else:
+            await msg.reply("Gagal masuk voice channel sekarang. Coba lagi sebentar ya!")
+        return
+    except Exception as e:
+        print(f"❌ VOICE JOIN ERROR: {type(e).__name__}")
+        await msg.reply("Gagal masuk voice channel sekarang. Coba lagi sebentar ya!")
+        return
+
+    await asyncio.to_thread(_set_voice_target, msg.guild.id, target.id)
+    if status == "already":
+        await msg.reply(f"Gue udah di **{target.name}** kok, siap nemenin 24/7! 🎧")
+    elif status == "moved":
+        await msg.reply(f"Siap pindah ke **{target.name}**! Gue temenin di sini 24/7. 🎧")
+    else:
+        await msg.reply(f"Sip, gue udah naik ke **{target.name}**! Siap nemenin 24/7. 🎧")
+
+
+async def perintah_leave(msg):
+
+    if msg.guild is None:
+        await msg.reply("Perintah `!leave` cuma bisa dipakai di server ya, bukan di DM.")
+        return
+
+    await asyncio.to_thread(_set_voice_target, msg.guild.id, None)
+    vc = getattr(msg.guild, "voice_client", None)
+    if vc is None or not vc.is_connected():
+        await msg.reply("Gue lagi nggak ada di voice channel kok.")
+        return
+
+    try:
+        await vc.disconnect(force=False)
+        await msg.reply("Oke, gue turun dari voice dulu ya! Panggil lagi pakai `!join` kapan aja. 👋")
+    except Exception as e:
+        print(f"❌ VOICE LEAVE ERROR: {type(e).__name__}")
+        await msg.reply("Gagal keluar dari voice channel. Coba lagi sebentar ya!")
+
+
+_HARI_ID = (
+    "Senin", "Selasa", "Rabu", "Kamis", "Jumat", "Sabtu", "Minggu"
+)
+_BULAN_ID = (
+    "", "Januari", "Februari", "Maret", "April", "Mei", "Juni",
+    "Juli", "Agustus", "September", "Oktober", "November", "Desember"
+)
+_WMO_CUACA_ID = {
+    0: "Cerah",
+    1: "Cerah berawan",
+    2: "Berawan sebagian",
+    3: "Mendung",
+    45: "Berkabut",
+    48: "Kabut tebal",
+    51: "Gerimis ringan",
+    53: "Gerimis sedang",
+    55: "Gerimis lebat",
+    56: "Gerimis beku ringan",
+    57: "Gerimis beku lebat",
+    61: "Hujan ringan",
+    63: "Hujan sedang",
+    65: "Hujan lebat",
+    66: "Hujan beku ringan",
+    67: "Hujan beku lebat",
+    71: "Salju ringan",
+    73: "Salju sedang",
+    75: "Salju lebat",
+    80: "Hujan lokal ringan",
+    81: "Hujan lokal sedang",
+    82: "Hujan lokal deras",
+    95: "Badai petir",
+    96: "Badai petir disertai hujan es ringan",
+    99: "Badai petir disertai hujan es lebat",
+}
+
+
+def get_waktu_jakarta():
+
+    now = datetime.now(JAKARTA_TZ)
+    hari = _HARI_ID[now.weekday()]
+    bulan = _BULAN_ID[now.month]
+    tanggal_str = f"{hari}, {now.day} {bulan} {now.year}"
+    jam_str = f"{now.hour:02d}:{now.minute:02d} WIB"
+    return {
+        "hari": hari,
+        "tanggal": now.day,
+        "bulan": bulan,
+        "tahun": now.year,
+        "jam": jam_str,
+        "lengkap": f"{tanggal_str}, pukul {jam_str}",
+    }
+
+
+def _fetch_cuaca_jakarta_sync():
+
+    now_mono = time.monotonic()
+    with _weather_lock:
+        cached_data = _weather_cache["data"]
+        cached_ts = _weather_cache["ts"]
+        if cached_data is not None and (now_mono - cached_ts) < WEATHER_CACHE_TTL:
+            return cached_data
+
+    try:
+        req = urllib.request.Request(
+            WEATHER_API_URL,
+            headers={"User-Agent": "Vodzyn-Bot/1.0 (Jakarta Weather)"},
+        )
+        with urllib.request.urlopen(req, timeout=WEATHER_TIMEOUT) as resp:
+            raw = resp.read(16384)
+        payload = json.loads(raw.decode("utf-8"))
+        current = payload.get("current") or {}
+        temp = current.get("temperature_2m")
+        feels = current.get("apparent_temperature")
+        humidity = current.get("relative_humidity_2m")
+        wind = current.get("wind_speed_10m")
+        code = current.get("weather_code")
+        if temp is None:
+            raise ValueError("Data suhu tidak tersedia")
+        kondisi = _WMO_CUACA_ID.get(int(code), "Tidak diketahui") if code is not None else "Tidak diketahui"
+        data = {
+            "kondisi": kondisi,
+            "suhu_c": float(temp),
+            "terasa_c": float(feels) if feels is not None else None,
+            "kelembapan_persen": int(humidity) if humidity is not None else None,
+            "angin_kmj": float(wind) if wind is not None else None,
+            "sumber": "Open-Meteo",
+        }
+        with _weather_lock:
+            _weather_cache["ts"] = now_mono
+            _weather_cache["data"] = data
+        return data
+    except Exception as e:
+        print(f"⚠️ WEATHER FETCH ERROR: {type(e).__name__}")
+        return cached_data
+
+
+def format_konteks_jakarta(cuaca):
+
+    waktu = get_waktu_jakarta()
+    lines = [
+        f"Waktu Jakarta saat ini: {waktu['lengkap']}",
+        f"Hari: {waktu['hari']} | Tanggal: {waktu['tanggal']} | Bulan: {waktu['bulan']} | Tahun: {waktu['tahun']}",
+    ]
+    if cuaca:
+        cuaca_line = f"Cuaca Jakarta saat ini: {cuaca['kondisi']}, suhu {cuaca['suhu_c']:.1f}°C"
+        if cuaca.get("terasa_c") is not None:
+            cuaca_line += f" (terasa seperti {cuaca['terasa_c']:.1f}°C)"
+        if cuaca.get("kelembapan_persen") is not None:
+            cuaca_line += f", kelembapan {cuaca['kelembapan_persen']}%"
+        if cuaca.get("angin_kmj") is not None:
+            cuaca_line += f", angin {cuaca['angin_kmj']:.1f} km/jam"
+        lines.append(cuaca_line)
+    else:
+        lines.append("Cuaca Jakarta saat ini: data sedang tidak tersedia (jangan mengarang angka suhu atau kondisi cuaca).")
+    return "\n".join(lines)
+
+
+async def perintah_cuaca(msg):
+
+    waktu = get_waktu_jakarta()
+    cuaca = await asyncio.to_thread(_fetch_cuaca_jakarta_sync)
+    if cuaca:
+        detail = f"🌤️ **Jakarta sekarang**\n"
+        detail += f"🗓️ {waktu['lengkap']}\n"
+        detail += f"☁️ Cuaca: **{cuaca['kondisi']}**\n"
+        detail += f"🌡️ Suhu: **{cuaca['suhu_c']:.1f}°C**"
+        if cuaca.get("terasa_c") is not None:
+            detail += f" (terasa {cuaca['terasa_c']:.1f}°C)"
+        if cuaca.get("kelembapan_persen") is not None:
+            detail += f"\n💧 Kelembapan: {cuaca['kelembapan_persen']}%"
+        if cuaca.get("angin_kmj") is not None:
+            detail += f" | 💨 Angin: {cuaca['angin_kmj']:.1f} km/jam"
+    else:
+        detail = (
+            f"🗓️ **Jakarta sekarang:** {waktu['lengkap']}\n"
+            "☁️ Data cuaca Jakarta lagi nggak bisa diambil sekarang. Coba lagi sebentar ya!"
+        )
+    await msg.reply(detail)
+
+
 async def perintah_memory(msg):
 
     memories = await asyncio.to_thread(ambil_memories_dengan_id, msg.author.id)
@@ -2045,6 +2337,8 @@ async def on_ready():
     print(f"🆔 BOT ID: {bot.user.id}")
     print("🧠 DEEP MEMORY: ACTIVE")
     print("👁️ VISION ENGINE: ACTIVE")
+    print("🎧 VOICE 24/7 STAY: ACTIVE")
+    print("🕒 JAKARTA TIME & WEATHER: ACTIVE")
     print(f"🎨 IMAGE GEN (CF): {'ACTIVE' if (CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN) else 'DISABLED'}")
     print("💬 REPLY-AWARE: ACTIVE")
     print("💾 SQLITE DATABASE: ACTIVE")
@@ -2059,6 +2353,7 @@ async def on_ready():
         bot.backup_task_started = True
 
         _track_task(backup_loop())
+        _track_task(voice_watchdog_loop())
 
         # Backup awal
         await asyncio.to_thread(buat_backup)
@@ -2112,6 +2407,18 @@ async def on_message(msg):
             if command_low == "!forget" or command_low.startswith("!forget "):
                 arg = command_raw[len("!forget"):].strip()
                 await perintah_forget(msg, arg)
+                return
+
+            if command_low == "!join":
+                await perintah_join(msg)
+                return
+
+            if command_low == "!leave":
+                await perintah_leave(msg)
+                return
+
+            if command_low in ("!cuaca", "!waktu"):
+                await perintah_cuaca(msg)
                 return
 
             if command_low in ("!gambar", "!img") or command_low.startswith(("!gambar ", "!img ")):
@@ -2213,14 +2520,24 @@ async def on_message(msg):
                 )
                 return
 
-            # Memory khusus pengguna yang sedang berbicara.
+            # Memory khusus pengguna yang sedang berbicara + konteks waktu & cuaca Jakarta.
             memories = await asyncio.to_thread(format_memories, msg.author.id)
+            cuaca_jakarta = await asyncio.to_thread(_fetch_cuaca_jakarta_sync)
+            konteks_jakarta = format_konteks_jakarta(cuaca_jakarta)
             mode = "vision" if image_parts else "chat"
             vision_section = f"\n{VISION_SYSTEM_NOTE}\n" if image_parts else ""
 
             system_prompt = f"""
 {PERSONA}
 {vision_section}
+================================
+WAKTU & CUACA JAKARTA SAAT INI
+================================
+
+{konteks_jakarta}
+
+Gunakan data waktu, tanggal, dan cuaca Jakarta di atas jika relevan atau saat ditanya.
+
 ================================
 INGATAN JANGKA PANJANG PENGGUNA
 ================================
