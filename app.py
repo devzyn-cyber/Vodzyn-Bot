@@ -2042,13 +2042,17 @@ async def perintah_join(msg):
         await msg.reply("Gue nggak punya izin **Connect** ke voice channel itu.")
         return
     except (RuntimeError, ImportError) as e:
-        if "nacl" in str(e).lower():
+        pesan_err = str(e).lower()
+        print(f"❌ VOICE JOIN ERROR: {type(e).__name__}: {e}")
+        if "davey" in pesan_err:
+            await msg.reply("Library `davey` belum terpasang di hosting. Redeploy dengan `requirements.txt` terbaru ya!")
+        elif "nacl" in pesan_err:
             await msg.reply("Library `PyNaCl` belum terpasang di hosting. Install dulu ya!")
         else:
             await msg.reply("Gagal masuk voice channel sekarang. Coba lagi sebentar ya!")
         return
     except Exception as e:
-        print(f"❌ VOICE JOIN ERROR: {type(e).__name__}")
+        print(f"❌ VOICE JOIN ERROR: {type(e).__name__}: {e}")
         await msg.reply("Gagal masuk voice channel sekarang. Coba lagi sebentar ya!")
         return
 

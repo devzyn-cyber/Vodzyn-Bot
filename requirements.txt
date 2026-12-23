@@ -1,5 +1,6 @@
 google-genai
-discord.py>=2.3.0
+discord.py[voice]>=2.7.0
 flask
 gunicorn
 PyNaCl>=1.5.0
+davey>=0.1.0
