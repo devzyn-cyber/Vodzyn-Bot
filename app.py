@@ -64,6 +64,43 @@ WEATHER_API_URL = (
 )
 WEATHER_CACHE_TTL = 900  # 15 menit
 WEATHER_TIMEOUT = 6
+
+REMINDERS_PATH = Path(os.getenv(
+    "REMINDERS_PATH", str(DATA_DIR / "reminders.json")
+))
+REMINDER_CHECK_INTERVAL = 15
+MAX_REMINDERS_PER_USER = 10
+MIN_REMINDER_SECONDS = 10
+MAX_REMINDER_SECONDS = 30 * 24 * 3600
+MAX_REMINDER_TEXT_LEN = 200
+_reminder_lock = threading.Lock()
+_reminder_async_lock = None
+
+
+def _get_reminder_async_lock():
+
+    global _reminder_async_lock
+    if _reminder_async_lock is None:
+        _reminder_async_lock = asyncio.Lock()
+    return _reminder_async_lock
+
+GREETING_STATE_PATH = Path(os.getenv(
+    "GREETING_STATE_PATH", str(DATA_DIR / "greeting_state.json")
+))
+AUTO_GREETING_ENABLED = os.getenv("AUTO_GREETING_ENABLED", "1").strip().lower() not in (
+    "0", "false", "no"
+)
+try:
+    GREETING_MORNING_HOUR = max(0, min(23, int(os.getenv("GREETING_MORNING_HOUR", "7"))))
+except ValueError:
+    GREETING_MORNING_HOUR = 7
+try:
+    GREETING_NIGHT_HOUR = max(0, min(23, int(os.getenv("GREETING_NIGHT_HOUR", "22"))))
+except ValueError:
+    GREETING_NIGHT_HOUR = 22
+GREETING_CHECK_INTERVAL = 60
+GREETING_SEND_WINDOW_MINUTES = 10
+_greeting_lock = threading.Lock()
 _weather_cache = {"ts": 0.0, "data": None}
 _weather_lock = threading.Lock()
 
@@ -1051,6 +1088,39 @@ Keluarkan JSON sesuai instruksi sistem.
 # 9. AUTO BACKUP
 # ==========================================
 
+def _backup_satu_json(source_path, prefix, timestamp, lock_obj):
+
+    try:
+        with lock_obj:
+            if not source_path.exists():
+                return False
+            raw = source_path.read_text(encoding="utf-8")
+        # Pastikan isi JSON utuh & valid sebelum ditulis ke folder backup.
+        json.loads(raw)
+        tujuan = BACKUP_DIR / f"{prefix}_{timestamp}.json"
+        sementara = BACKUP_DIR / f"{prefix}_{timestamp}.tmp"
+        sementara.write_text(raw, encoding="utf-8")
+        os.replace(sementara, tujuan)
+
+        lama = sorted(
+            BACKUP_DIR.glob(f"{prefix}_*.json"),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True
+        )
+        for old in lama[MAX_BACKUPS:]:
+            old.unlink(missing_ok=True)
+        return True
+    except Exception as e:
+        print(f"⚠️ JSON BACKUP ERROR ({prefix}): {type(e).__name__}: {e}")
+        return False
+
+
+def _backup_json_state(timestamp):
+
+    _backup_satu_json(REMINDERS_PATH, "reminders", timestamp, _reminder_lock)
+    _backup_satu_json(GREETING_STATE_PATH, "greeting_state", timestamp, _greeting_lock)
+
+
 def buat_backup():
 
     BACKUP_DIR.mkdir(parents=True, exist_ok=True)
@@ -1078,6 +1148,8 @@ def buat_backup():
 
         for old in backups[MAX_BACKUPS:]:
             old.unlink(missing_ok=True)
+
+        _backup_json_state(timestamp)
 
         print(f"💾 BACKUP BERHASIL: {tujuan}")
 
@@ -2660,6 +2732,380 @@ async def perintah_tutup(msg):
     )
 
 
+# ==========================================
+# 14B. REMINDER (!ingetin) & AUTO-GREETING (WIB)
+# ==========================================
+
+_DURATION_TOKEN_RE = re.compile(r"(\d+)\s*(hari|h|jam|j|menit|mnt|m|detik|dtk|s)", re.IGNORECASE)
+_CLOCK_TIME_RE = re.compile(r"^(\d{1,2}):(\d{2})(?:\s*wib)?$", re.IGNORECASE)
+
+
+def _muat_json_aman(path, default):
+
+    try:
+        if not path.exists():
+            return default
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if type(data) is type(default) else default
+    except Exception:
+        return default
+
+
+def _simpan_json_aman(path, data):
+
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, path)
+        return True
+    except Exception as e:
+        print(f"⚠️ JSON SAVE ERROR ({path.name}): {type(e).__name__}: {e}")
+        return False
+
+
+def _muat_reminders():
+
+    with _reminder_lock:
+        data = _muat_json_aman(REMINDERS_PATH, [])
+        hasil = []
+        for item in data:
+            if (
+                isinstance(item, dict)
+                and str(item.get("user_id", "")).isdigit()
+                and str(item.get("channel_id", "")).isdigit()
+                and isinstance(item.get("due_ts"), (int, float))
+                and isinstance(item.get("text"), str)
+            ):
+                hasil.append(item)
+        return hasil
+
+
+def _simpan_reminders(items):
+
+    with _reminder_lock:
+        return _simpan_json_aman(REMINDERS_PATH, items)
+
+
+def parse_waktu_reminder(arg_raw):
+
+    teks = (arg_raw or "").strip()
+    if not teks:
+        return None, None, None
+
+    parts = teks.split(None, 1)
+    token_awal = parts[0]
+    now_jkt = datetime.now(JAKARTA_TZ)
+
+    # Coba format jam Jakarta: "20:00 pesan" atau "20:00 WIB pesan"
+    sisa_clock = parts[1].strip() if len(parts) > 1 else ""
+    if sisa_clock.lower().startswith("wib "):
+        token_awal_wib = f"{token_awal} wib"
+        sisa_clock = sisa_clock[4:].strip()
+    else:
+        token_awal_wib = token_awal
+
+    m_clock = _CLOCK_TIME_RE.fullmatch(token_awal_wib)
+    if m_clock:
+        jam = int(m_clock.group(1))
+        menit = int(m_clock.group(2))
+        if not (0 <= jam <= 23 and 0 <= menit <= 59) or not sisa_clock:
+            return None, None, None
+        target = now_jkt.replace(hour=jam, minute=menit, second=0, microsecond=0)
+        if target <= now_jkt:
+            target = target + timedelta(days=1)
+        due_ts = target.timestamp()
+        label = f"{target.day} {_BULAN_ID[target.month]} {target.year}, {target.hour:02d}:{target.minute:02d} WIB"
+        return due_ts, sisa_clock[:MAX_REMINDER_TEXT_LEN], label
+
+    # Coba format durasi relatif di awal: "30m makan", "1j30m meeting", "2 jam tidur"
+    pos = 0
+    total_detik = 0
+    matched = False
+    while pos < len(teks):
+        m_dur = _DURATION_TOKEN_RE.match(teks, pos)
+        if not m_dur:
+            break
+        matched = True
+        nilai = int(m_dur.group(1))
+        satuan = m_dur.group(2).lower()
+        if satuan == "hari":
+            total_detik += nilai * 86400
+        elif satuan in ("jam", "j", "h"):
+            total_detik += nilai * 3600
+        elif satuan in ("menit", "mnt", "m"):
+            total_detik += nilai * 60
+        else:
+            total_detik += nilai
+        pos = m_dur.end()
+        while pos < len(teks) and teks[pos].isspace():
+            pos += 1
+
+    if not matched:
+        return None, None, None
+
+    pesan = teks[pos:].strip()
+    if not pesan:
+        return None, None, None
+
+    if total_detik < MIN_REMINDER_SECONDS or total_detik > MAX_REMINDER_SECONDS:
+        return "range_error", None, None
+
+    target = now_jkt + timedelta(seconds=total_detik)
+    label = f"{target.day} {_BULAN_ID[target.month]} {target.year}, {target.hour:02d}:{target.minute:02d} WIB"
+    return target.timestamp(), pesan[:MAX_REMINDER_TEXT_LEN], label
+
+
+async def _kirim_satu_reminder(item):
+
+    uid = int(item["user_id"])
+    cid = int(item["channel_id"])
+    pesan = item["text"]
+    teks_kirim = f"⏰ <@{uid}> Pengingat: **{pesan}**"
+    mentions = discord.AllowedMentions(users=[discord.Object(id=uid)], roles=False, everyone=False, replied_user=False)
+
+    ch = bot.get_channel(cid)
+    if ch is not None:
+        try:
+            await ch.send(teks_kirim, allowed_mentions=mentions)
+            return True
+        except Exception as e:
+            print(f"⚠️ REMINDER CHANNEL SEND ERROR ({cid}): {type(e).__name__}")
+
+    try:
+        user = bot.get_user(uid) or await bot.fetch_user(uid)
+        if user is not None:
+            await user.send(teks_kirim)
+            return True
+    except Exception as e:
+        print(f"⚠️ REMINDER DM SEND ERROR ({uid}): {type(e).__name__}")
+    return False
+
+
+async def reminder_loop():
+
+    while True:
+        await asyncio.sleep(REMINDER_CHECK_INTERVAL)
+        try:
+            if not bot.is_ready():
+                continue
+            jatuh_tempo = []
+            async with _get_reminder_async_lock():
+                now_ts = time.time()
+                items = await asyncio.to_thread(_muat_reminders)
+                if not items:
+                    continue
+                sisa = []
+                for item in items:
+                    if item["due_ts"] <= now_ts:
+                        jatuh_tempo.append(item)
+                    else:
+                        sisa.append(item)
+                if not jatuh_tempo:
+                    continue
+                await asyncio.to_thread(_simpan_reminders, sisa)
+            # Lock sudah dilepas sebelum mengirim API Discord.
+            for item in jatuh_tempo:
+                await _kirim_satu_reminder(item)
+        except Exception as e:
+            print(f"⚠️ REMINDER LOOP ERROR: {type(e).__name__}: {e}")
+
+
+async def perintah_ingetin(msg, arg=""):
+
+    arg = (arg or "").strip()
+    low = arg.lower()
+
+    if not arg or low in ("help", "cara"):
+        await msg.reply(
+            "Cara pakai `!ingetin`:\n"
+            "• `!ingetin 30m makan` (relatif: `s`/`detik`, `m`/`menit`, `j`/`jam`, `hari`)\n"
+            "• `!ingetin 1j30m meeting`\n"
+            "• `!ingetin 20:00 WIB live` (jam Jakarta)\n"
+            "• `!ingetin list` — lihat pengingat aktif\n"
+            "• `!ingetin hapus <nomor>` — batalkan pengingat"
+        )
+        return
+
+    if low in ("list", "daftar"):
+        items = [r for r in _muat_reminders() if int(r["user_id"]) == msg.author.id]
+        if not items:
+            await msg.reply("Lo belum punya pengingat aktif. Tambah pakai `!ingetin 30m <pesan>`.")
+            return
+        items.sort(key=lambda r: r["due_ts"])
+        baris = ["⏰ **Pengingat aktif lo:**"]
+        for idx, r in enumerate(items, 1):
+            dt = datetime.fromtimestamp(r["due_ts"], tz=JAKARTA_TZ)
+            waktu_lbl = f"{dt.day} {_BULAN_ID[dt.month]} {dt.hour:02d}:{dt.minute:02d} WIB"
+            baris.append(f"{idx}. **{waktu_lbl}** — {r['text']}")
+        await msg.reply("\n".join(baris))
+        return
+
+    if low.startswith(("hapus ", "batal ")):
+        nomor_raw = arg.split(None, 1)[1].strip()
+        if not nomor_raw.isdigit():
+            await msg.reply("Masukkan nomor pengingat dari `!ingetin list`, contoh: `!ingetin hapus 1`.")
+            return
+        idx_target = int(nomor_raw) - 1
+        target = None
+        async with _get_reminder_async_lock():
+            semua = await asyncio.to_thread(_muat_reminders)
+            milik_user = sorted(
+                [r for r in semua if int(r["user_id"]) == msg.author.id],
+                key=lambda r: r["due_ts"]
+            )
+            if 0 <= idx_target < len(milik_user):
+                target = milik_user[idx_target]
+                sisa = [r for r in semua if r is not target]
+                await asyncio.to_thread(_simpan_reminders, sisa)
+        if target is None:
+            await msg.reply("Nomor pengingat tidak ditemukan. Cek dulu pakai `!ingetin list`.")
+            return
+        await msg.reply(f"Sip, pengingat **{target['text']}** dibatalkan! ✅")
+        return
+
+    due_ts, pesan, label = parse_waktu_reminder(arg)
+    if due_ts == "range_error":
+        await msg.reply("Durasi pengingat harus antara **10 detik** sampai **30 hari** ya.")
+        return
+    if due_ts is None:
+        await msg.reply(
+            "Format waktunya belum kebaca. Contoh yang benar:\n"
+            "`!ingetin 30m makan` atau `!ingetin 20:00 WIB live`."
+        )
+        return
+
+    penuh = False
+    async with _get_reminder_async_lock():
+        semua = await asyncio.to_thread(_muat_reminders)
+        jumlah_user = sum(1 for r in semua if int(r["user_id"]) == msg.author.id)
+        if jumlah_user >= MAX_REMINDERS_PER_USER:
+            penuh = True
+        else:
+            semua.append({
+                "user_id": int(msg.author.id),
+                "channel_id": int(msg.channel.id),
+                "due_ts": float(due_ts),
+                "text": pesan,
+                "created_ts": time.time(),
+            })
+            await asyncio.to_thread(_simpan_reminders, semua)
+
+    if penuh:
+        await msg.reply(f"Maksimal {MAX_REMINDERS_PER_USER} pengingat aktif per user ya. Hapus dulu yang lama pakai `!ingetin hapus <nomor>`.")
+        return
+    await msg.reply(f"Sip! Gue ingetin **{pesan}** pada **{label}** ⏰")
+
+
+def _muat_greeting_state():
+
+    with _greeting_lock:
+        data = _muat_json_aman(GREETING_STATE_PATH, {})
+        if "enabled" not in data:
+            data["enabled"] = AUTO_GREETING_ENABLED
+        return data
+
+
+def _simpan_greeting_state(state):
+
+    with _greeting_lock:
+        return _simpan_json_aman(GREETING_STATE_PATH, state)
+
+
+def _buat_pesan_sapaan(slot, cuaca):
+
+    waktu = get_waktu_jakarta()
+    if slot == "morning":
+        if cuaca:
+            return (
+                f"☀️ Pagi semua! Hari ini **{waktu['lengkap']}**.\n"
+                f"Cuaca Jakarta sekarang: **{cuaca['kondisi']}**, suhu **{cuaca['suhu_c']:.1f}°C**"
+                + (f" (terasa {cuaca['terasa_c']:.1f}°C)" if cuaca.get("terasa_c") is not None else "")
+                + ".\nSemangat beraktivitas hari ini! 💪"
+            )
+        return (
+            f"☀️ Pagi semua! Hari ini **{waktu['lengkap']}**.\n"
+            "Semangat beraktivitas hari ini, jangan lupa sarapan! 💪"
+        )
+    return (
+        f"🌙 Udah **{waktu['jam']}** nih ({waktu['hari']}, {waktu['tanggal']} {waktu['bulan']}).\n"
+        "Jangan lupa istirahat ya buat yang udah selesai aktivitas hari ini. Selamat malam! ✨"
+    )
+
+
+async def greeting_loop():
+
+    while True:
+        await asyncio.sleep(GREETING_CHECK_INTERVAL)
+        try:
+            if not bot.is_ready():
+                continue
+            state = _muat_greeting_state()
+            if not state.get("enabled", True):
+                continue
+
+            now_jkt = datetime.now(JAKARTA_TZ)
+            today_key = now_jkt.strftime("%Y-%m-%d")
+
+            slot = None
+            if now_jkt.hour == GREETING_MORNING_HOUR and now_jkt.minute < GREETING_SEND_WINDOW_MINUTES:
+                slot = "morning"
+            elif now_jkt.hour == GREETING_NIGHT_HOUR and now_jkt.minute < GREETING_SEND_WINDOW_MINUTES:
+                slot = "night"
+
+            if slot is None or state.get(slot) == today_key:
+                continue
+
+            ch = bot.get_channel(CHANNEL_ID)
+            if ch is None:
+                continue
+
+            cuaca = await asyncio.to_thread(_fetch_cuaca_jakarta_sync) if slot == "morning" else None
+            pesan = _buat_pesan_sapaan(slot, cuaca)
+            await ch.send(pesan)
+            state[slot] = today_key
+            await asyncio.to_thread(_simpan_greeting_state, state)
+            print(f"👋 AUTO-GREETING ({slot}) terkirim untuk {today_key}")
+        except Exception as e:
+            print(f"⚠️ GREETING LOOP ERROR: {type(e).__name__}: {e}")
+
+
+async def perintah_sapa(msg, arg=""):
+
+    if OWNER_ID is None or msg.author.id != OWNER_ID:
+        await msg.reply("Perintah `!sapa` khusus untuk `OWNER_ID` ya.")
+        return
+
+    aksi = (arg or "").strip().lower()
+    state = _muat_greeting_state()
+
+    if aksi == "on":
+        state["enabled"] = True
+        await asyncio.to_thread(_simpan_greeting_state, state)
+        await msg.reply(
+            f"Auto-greeting Jakarta **AKTIF** (pagi `{GREETING_MORNING_HOUR:02d}:00 WIB`, malam `{GREETING_NIGHT_HOUR:02d}:00 WIB`)."
+        )
+        return
+
+    if aksi == "off":
+        state["enabled"] = False
+        await asyncio.to_thread(_simpan_greeting_state, state)
+        await msg.reply("Auto-greeting Jakarta **DIMATIKAN**.")
+        return
+
+    if aksi == "test":
+        cuaca = await asyncio.to_thread(_fetch_cuaca_jakarta_sync)
+        await msg.reply(_buat_pesan_sapaan("morning", cuaca))
+        return
+
+    status = "AKTIF" if state.get("enabled", True) else "MATI"
+    await msg.reply(
+        f"Status auto-greeting: **{status}**\n"
+        f"Jadwal: pagi `{GREETING_MORNING_HOUR:02d}:00 WIB`, malam `{GREETING_NIGHT_HOUR:02d}:00 WIB`.\n"
+        "Pakai `!sapa on`, `!sapa off`, atau `!sapa test`."
+    )
+
+
 async def perintah_memory(msg):
 
     memories = await asyncio.to_thread(ambil_memories_dengan_id, msg.author.id)
@@ -2791,6 +3237,8 @@ async def on_ready():
     print("🎧 VOICE 24/7 STAY: ACTIVE")
     print("🕒 JAKARTA TIME & WEATHER: ACTIVE")
     print("🔒 PRIVATE CHAT PANEL: ACTIVE")
+    print("⏰ REMINDER (!ingetin): ACTIVE")
+    print(f"👋 AUTO-GREETING WIB: {'ACTIVE' if AUTO_GREETING_ENABLED else 'DISABLED'} ({GREETING_MORNING_HOUR:02d}:00 / {GREETING_NIGHT_HOUR:02d}:00)")
     print(f"🎨 IMAGE GEN (CF): {'ACTIVE' if (CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN) else 'DISABLED'}")
     print("💬 REPLY-AWARE: ACTIVE")
     print("💾 SQLITE DATABASE: ACTIVE")
@@ -2814,6 +3262,8 @@ async def on_ready():
 
         _track_task(backup_loop())
         _track_task(voice_watchdog_loop())
+        _track_task(reminder_loop())
+        _track_task(greeting_loop())
 
         # Backup awal
         await asyncio.to_thread(buat_backup)
@@ -2889,6 +3339,18 @@ async def on_message(msg):
 
             if command_low == "!tutup":
                 await perintah_tutup(msg)
+                return
+
+            if command_low in ("!ingetin", "!reminder") or command_low.startswith(("!ingetin ", "!reminder ")):
+                parts = command_raw.split(None, 1)
+                arg = parts[1].strip() if len(parts) > 1 else ""
+                await perintah_ingetin(msg, arg)
+                return
+
+            if command_low == "!sapa" or command_low.startswith("!sapa "):
+                parts = command_raw.split(None, 1)
+                arg = parts[1].strip() if len(parts) > 1 else ""
+                await perintah_sapa(msg, arg)
                 return
 
             if command_low in ("!gambar", "!img") or command_low.startswith(("!gambar ", "!img ")):
