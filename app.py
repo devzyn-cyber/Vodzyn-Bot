@@ -2225,6 +2225,441 @@ async def perintah_cuaca(msg):
     await msg.reply(detail)
 
 
+PRIVATE_TOPIC_PREFIX = "dev-private:"
+PRIVATE_TOPIC_RE = re.compile(r"^dev-private:([0-9]{15,22})$")
+PRIVATE_CREATE_COOLDOWN = 30  # detik per (guild_id, user_id)
+PRIVATE_CLOSE_DELAY = 2.0
+PRIVATE_CLOSE_CONFIRM_TIMEOUT = 30.0
+_private_create_locks = {}
+_private_create_cooldowns = {}
+_private_closing_channels = set()
+
+
+def _bersihkan_state_privat_ram():
+
+    now = time.monotonic()
+    expired = [k for k, ts in _private_create_cooldowns.items() if ts <= now]
+    for k in expired:
+        _private_create_cooldowns.pop(k, None)
+    idle_locks = [
+        k for k, lk in list(_private_create_locks.items())
+        if not lk.locked() and k not in _private_create_cooldowns
+    ]
+    for k in idle_locks:
+        _private_create_locks.pop(k, None)
+
+
+def _ambil_pemilik_channel_privat(channel):
+
+    if channel is None or getattr(channel, "guild", None) is None:
+        return None
+    topic = getattr(channel, "topic", None)
+    if not isinstance(topic, str):
+        return None
+    m = PRIVATE_TOPIC_RE.fullmatch(topic.strip())
+    if not m:
+        return None
+    return int(m.group(1))
+
+
+def _cari_channel_privat_user(guild, user_id):
+
+    for ch in getattr(guild, "text_channels", None) or []:
+        if _ambil_pemilik_channel_privat(ch) == int(user_id):
+            return ch
+    return None
+
+
+def _nama_channel_privat(user):
+
+    base = getattr(user, "name", "") or getattr(user, "display_name", "") or str(user.id)
+    slug = re.sub(r"[^a-z0-9]+", "-", base.lower()).strip("-")[:20] or str(user.id)[-4:]
+    return f"privat-{slug}"
+
+
+def _boleh_tutup_channel_privat(channel, user):
+
+    pemilik_id = _ambil_pemilik_channel_privat(channel)
+    if pemilik_id is None or user is None:
+        return False
+    if user.id == pemilik_id:
+        return True
+    if OWNER_ID is not None and user.id == OWNER_ID:
+        return True
+    perms = getattr(user, "guild_permissions", None)
+    return bool(perms and getattr(perms, "manage_channels", False))
+
+
+def _sisa_cooldown_privat(guild_id, user_id):
+
+    _bersihkan_state_privat_ram()
+    expiry = _private_create_cooldowns.get((int(guild_id), int(user_id)), 0.0)
+    sisa = expiry - time.monotonic()
+    return max(0.0, sisa)
+
+
+async def _kirim_notif_owner_privat(guild, user, channel):
+
+    if OWNER_ID is None or user.id == OWNER_ID:
+        return
+    try:
+        owner = bot.get_user(OWNER_ID)
+        if owner is None:
+            owner = await bot.fetch_user(OWNER_ID)
+        if owner is None:
+            return
+        guild_name = getattr(guild, "name", "Unknown Server")
+        ch_mention = getattr(channel, "mention", f"#{getattr(channel, 'name', 'privat')}")
+        ch_name = getattr(channel, "name", "privat")
+        embed = discord.Embed(
+            title="🔔 Channel Privat Baru Dibuat",
+            description=(
+                f"**User:** {user.name} (`{user.id}`)\n"
+                f"**Server:** {guild_name}\n"
+                f"**Channel:** {ch_mention} (`#{ch_name}`)"
+            ),
+            color=0x57F287,
+        )
+        await owner.send(embed=embed)
+    except discord.Forbidden:
+        print("⚠️ PRIVATE NOTIF SKIPPED: DM owner tertutup")
+    except Exception as e:
+        print(f"⚠️ PRIVATE NOTIF ERROR: {type(e).__name__}: {e}")
+
+
+async def _hapus_channel_privat_setelah_jeda(guild, channel_id, expected_owner_id, actor, delay=PRIVATE_CLOSE_DELAY):
+
+    key = int(channel_id)
+    try:
+        await asyncio.sleep(delay)
+
+        target_ch = guild.get_channel(key) if guild is not None and hasattr(guild, "get_channel") else None
+        if target_ch is None:
+            print(f"ℹ️ PRIVATE CLOSE SKIPPED: channel {key} sudah tidak ditemukan")
+            return "not_found"
+
+        # Validasi ulang kepemilikan marker & izin tepat sebelum penghapusan.
+        current_owner = _ambil_pemilik_channel_privat(target_ch)
+        if current_owner is None or current_owner != int(expected_owner_id):
+            print(f"⚠️ PRIVATE CLOSE ABORTED: marker topic berubah pada channel {key}")
+            return "topic_changed"
+
+        if not _boleh_tutup_channel_privat(target_ch, actor):
+            print(f"⚠️ PRIVATE CLOSE ABORTED: izin aktor berubah pada channel {key}")
+            return "forbidden"
+
+        await target_ch.delete(reason=f"Channel privat Dev ditutup oleh {actor.id}")
+        return "deleted"
+    except discord.NotFound:
+        print(f"ℹ️ PRIVATE CLOSE: channel {key} sudah dihapus sebelumnya")
+        return "not_found"
+    except discord.Forbidden:
+        print(f"❌ PRIVATE CLOSE FORBIDDEN: tidak punya izin Manage Channels pada {key}")
+        return "forbidden"
+    except Exception as e:
+        print(f"⚠️ PRIVATE CLOSE ERROR: {type(e).__name__}: {e}")
+        return "error"
+    finally:
+        _private_closing_channels.discard(key)
+
+
+class PrivateCloseConfirmView(discord.ui.View):
+
+    def __init__(self, expected_owner_id=None, channel_id=None):
+        super().__init__(timeout=PRIVATE_CLOSE_CONFIRM_TIMEOUT)
+        self.expected_owner_id = expected_owner_id
+        self.channel_id = channel_id
+
+    @discord.ui.button(
+        label="Ya, Tutup Channel",
+        emoji="✅",
+        style=discord.ButtonStyle.danger,
+        custom_id="dev_private_close_confirm"
+    )
+    async def konfirmasi_tutup(self, interaction: discord.Interaction, button: discord.ui.Button):
+
+        ch = interaction.channel
+        pemilik_id = _ambil_pemilik_channel_privat(ch)
+        if pemilik_id is None:
+            await interaction.response.send_message(
+                "Channel ini bukan channel privat Dev yang valid (atau marker sudah berubah).",
+                ephemeral=True
+            )
+            return
+
+        if self.expected_owner_id is not None and pemilik_id != int(self.expected_owner_id):
+            await interaction.response.send_message(
+                "Validasi kepemilikan channel gagal. Penutupan dibatalkan.",
+                ephemeral=True
+            )
+            return
+
+        if not _boleh_tutup_channel_privat(ch, interaction.user):
+            await interaction.response.send_message(
+                "Cuma pemilik channel privat ini, `OWNER_ID`, atau admin (`Manage Channels`) yang bisa menutupnya.",
+                ephemeral=True
+            )
+            return
+
+        if ch.id in _private_closing_channels:
+            await interaction.response.send_message(
+                "Channel ini sudah dalam proses penutupan.",
+                ephemeral=True
+            )
+            return
+
+        _private_closing_channels.add(ch.id)
+        await interaction.response.send_message(
+            "Oke, channel privat ini ditutup dalam 2 detik. Sampai ketemu lagi! 👋"
+        )
+        _track_task(
+            _hapus_channel_privat_setelah_jeda(
+                interaction.guild, ch.id, pemilik_id, interaction.user, PRIVATE_CLOSE_DELAY
+            )
+        )
+
+    @discord.ui.button(
+        label="Batal",
+        emoji="❌",
+        style=discord.ButtonStyle.secondary,
+        custom_id="dev_private_close_cancel"
+    )
+    async def batal_tutup(self, interaction: discord.Interaction, button: discord.ui.Button):
+
+        await interaction.response.send_message(
+            "Sip, penutupan channel privat dibatalkan.",
+            ephemeral=True
+        )
+
+
+class PrivateChannelControlView(discord.ui.View):
+
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(
+        label="Tutup Channel",
+        emoji="🗑️",
+        style=discord.ButtonStyle.danger,
+        custom_id="dev_private_close"
+    )
+    async def tutup_channel(self, interaction: discord.Interaction, button: discord.ui.Button):
+
+        ch = interaction.channel
+        pemilik_id = _ambil_pemilik_channel_privat(ch)
+        if pemilik_id is None:
+            await interaction.response.send_message(
+                "Tombol ini cuma berlaku di dalam channel privat Dev yang valid.",
+                ephemeral=True
+            )
+            return
+
+        if not _boleh_tutup_channel_privat(ch, interaction.user):
+            await interaction.response.send_message(
+                "Cuma pemilik channel privat ini, `OWNER_ID`, atau admin (`Manage Channels`) yang bisa menutupnya.",
+                ephemeral=True
+            )
+            return
+
+        if ch.id in _private_closing_channels:
+            await interaction.response.send_message(
+                "Channel ini sudah dalam proses penutupan.",
+                ephemeral=True
+            )
+            return
+
+        await interaction.response.send_message(
+            "⚠️ Yakin mau menutup dan menghapus channel privat ini?",
+            view=PrivateCloseConfirmView(expected_owner_id=pemilik_id, channel_id=ch.id),
+            ephemeral=True
+        )
+
+
+class PrivateChatPanelView(discord.ui.View):
+
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(
+        label="Buat Channel Privat",
+        emoji="🔒",
+        style=discord.ButtonStyle.primary,
+        custom_id="dev_private_create"
+    )
+    async def buat_channel(self, interaction: discord.Interaction, button: discord.ui.Button):
+
+        guild = interaction.guild
+        user = interaction.user
+        if guild is None:
+            await interaction.response.send_message(
+                "Kita sudah di DM kok, langsung aja chat di sini! 💬",
+                ephemeral=True
+            )
+            return
+
+        pair_key = (int(guild.id), int(user.id))
+        lock = _private_create_locks.setdefault(pair_key, asyncio.Lock())
+        if lock.locked():
+            await interaction.response.send_message(
+                "Permintaan lo sedang diproses, tunggu sebentar ya!",
+                ephemeral=True
+            )
+            return
+
+        async with lock:
+            existing = _cari_channel_privat_user(guild, user.id)
+            if existing is not None:
+                await interaction.response.send_message(
+                    f"Lo udah punya channel privat aktif di {existing.mention} nih! Langsung gas ngobrol di sana aja.",
+                    ephemeral=True
+                )
+                return
+
+            sisa = _sisa_cooldown_privat(guild.id, user.id)
+            if sisa > 0:
+                detik = int(sisa) + 1
+                await interaction.response.send_message(
+                    f"Tunggu **{detik} detik** lagi sebelum membuat channel privat baru ya.",
+                    ephemeral=True
+                )
+                return
+
+            try:
+                me = getattr(guild, "me", None) or (guild.get_member(bot.user.id) if bot.user else None)
+                overwrites = {
+                    guild.default_role: discord.PermissionOverwrite(view_channel=False),
+                    user: discord.PermissionOverwrite(
+                        view_channel=True,
+                        send_messages=True,
+                        read_message_history=True,
+                        attach_files=True,
+                        embed_links=True,
+                    ),
+                }
+                if me is not None:
+                    overwrites[me] = discord.PermissionOverwrite(
+                        view_channel=True,
+                        send_messages=True,
+                        read_message_history=True,
+                        attach_files=True,
+                        embed_links=True,
+                        manage_channels=True,
+                    )
+
+                kategori = getattr(interaction.channel, "category", None)
+                nama_ch = _nama_channel_privat(user)
+                ch_baru = await guild.create_text_channel(
+                    name=nama_ch,
+                    category=kategori,
+                    overwrites=overwrites,
+                    topic=f"{PRIVATE_TOPIC_PREFIX}{user.id}",
+                    reason=f"Channel privat Dev untuk {user.id}",
+                )
+                _private_create_cooldowns[pair_key] = time.monotonic() + PRIVATE_CREATE_COOLDOWN
+            except discord.Forbidden:
+                await interaction.response.send_message(
+                    "Gue nggak punya izin **Manage Channels** di server ini. Minta admin aktifin dulu ya, atau klik **Lanjut di DM**!",
+                    ephemeral=True
+                )
+                return
+            except Exception as e:
+                print(f"❌ PRIVATE CREATE ERROR: {type(e).__name__}: {e}")
+                await interaction.response.send_message(
+                    "Gagal bikin channel privat sekarang. Coba lagi sebentar atau pakai tombol **Lanjut di DM**!",
+                    ephemeral=True
+                )
+                return
+
+        embed_welcome = discord.Embed(
+            title="🔒 Ruang Ngobrol Privat",
+            description=(
+                f"Halo {user.mention}! Ini ruang ngobrol privat berdua bareng gue.\n"
+                "Lo bisa langsung chat di sini **tanpa perlu mention** `@Dev`.\n\n"
+                "Kalau udah selesai, tinggal klik tombol **Tutup Channel** di bawah atau ketik `!tutup`.\n"
+                "_Catatan: administrator server Discord tetap dapat melihat semua channel sesuai izin server._"
+            ),
+            color=0x5865F2,
+        )
+        try:
+            await ch_baru.send(embed=embed_welcome, view=PrivateChannelControlView())
+        except Exception as e:
+            print(f"⚠️ PRIVATE WELCOME ERROR: {type(e).__name__}: {e}")
+
+        _track_task(_kirim_notif_owner_privat(guild, user, ch_baru))
+
+        await interaction.response.send_message(
+            f"Sip! Channel privat lo udah siap di {ch_baru.mention} 🔒",
+            ephemeral=True
+        )
+
+    @discord.ui.button(
+        label="Lanjut di DM",
+        emoji="💬",
+        style=discord.ButtonStyle.secondary,
+        custom_id="dev_private_dm"
+    )
+    async def lanjut_dm(self, interaction: discord.Interaction, button: discord.ui.Button):
+
+        try:
+            await interaction.user.send(
+                "Halo! Gue udah siap ngobrol privat di DM bareng lo. Langsung cerita aja di sini tanpa perlu mention ya! 💬"
+            )
+        except discord.Forbidden:
+            await interaction.response.send_message(
+                "DM lo lagi ketutup buat pesan dari server ini. Aktifin **Direct Messages** di pengaturan privasi server, atau pakai tombol **Buat Channel Privat**!",
+                ephemeral=True
+            )
+            return
+        except Exception as e:
+            print(f"⚠️ PRIVATE DM ERROR: {type(e).__name__}: {e}")
+            await interaction.response.send_message(
+                "Gagal kirim DM sekarang. Coba lagi sebentar ya!",
+                ephemeral=True
+            )
+            return
+
+        await interaction.response.send_message(
+            "Udah gue sapa di DM ya! Cek pesan masuk lo. 💬",
+            ephemeral=True
+        )
+
+
+async def perintah_privat(msg):
+
+    embed = discord.Embed(
+        title="🔒 Ngobrol Privat Bareng Dev",
+        description=(
+            "Mau ngobrol santai berdua tanpa rame di channel publik? Pilih salah satu tombol di bawah:\n\n"
+            "• **Buat Channel Privat** — bikin ruang teks khusus berdua di server ini (otomatis balas tanpa perlu mention).\n"
+            "• **Lanjut di DM** — pindah ngobrol langsung lewat DM.\n\n"
+            "_1 pengguna maksimal 1 channel privat aktif per server. Cooldown pembuatan 30 detik._"
+        ),
+        color=0x5865F2,
+    )
+    await msg.channel.send(embed=embed, view=PrivateChatPanelView())
+
+
+async def perintah_tutup(msg):
+
+    pemilik_id = _ambil_pemilik_channel_privat(msg.channel)
+    if pemilik_id is None:
+        await msg.reply("Perintah `!tutup` cuma bisa dipakai di dalam channel privat Dev yang valid ya.")
+        return
+
+    if not _boleh_tutup_channel_privat(msg.channel, msg.author):
+        await msg.reply("Cuma pemilik channel privat ini, `OWNER_ID`, atau admin (`Manage Channels`) yang bisa menutupnya.")
+        return
+
+    if msg.channel.id in _private_closing_channels:
+        await msg.reply("Channel ini sudah dalam proses penutupan.")
+        return
+
+    await msg.reply(
+        "⚠️ Yakin mau menutup dan menghapus channel privat ini?",
+        view=PrivateCloseConfirmView(expected_owner_id=pemilik_id, channel_id=msg.channel.id),
+    )
+
+
 async def perintah_memory(msg):
 
     memories = await asyncio.to_thread(ambil_memories_dengan_id, msg.author.id)
@@ -2355,6 +2790,7 @@ async def on_ready():
     print("👁️ VISION ENGINE: ACTIVE")
     print("🎧 VOICE 24/7 STAY: ACTIVE")
     print("🕒 JAKARTA TIME & WEATHER: ACTIVE")
+    print("🔒 PRIVATE CHAT PANEL: ACTIVE")
     print(f"🎨 IMAGE GEN (CF): {'ACTIVE' if (CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN) else 'DISABLED'}")
     print("💬 REPLY-AWARE: ACTIVE")
     print("💾 SQLITE DATABASE: ACTIVE")
@@ -2367,6 +2803,14 @@ async def on_ready():
     if not getattr(bot, "backup_task_started", False):
 
         bot.backup_task_started = True
+
+        if not getattr(bot, "private_views_registered", False):
+            try:
+                bot.add_view(PrivateChatPanelView())
+                bot.add_view(PrivateChannelControlView())
+                bot.private_views_registered = True
+            except Exception as e:
+                print(f"⚠️ VIEW REGISTER ERROR: {type(e).__name__}: {e}")
 
         _track_task(backup_loop())
         _track_task(voice_watchdog_loop())
@@ -2387,6 +2831,7 @@ async def on_message(msg):
         if msg.author.bot:
             return
 
+        pemilik_privat = _ambil_pemilik_channel_privat(msg.channel)
         dipanggil = (
             msg.channel.id == CHANNEL_ID
             or (
@@ -2394,6 +2839,7 @@ async def on_message(msg):
                 and bot.user in msg.mentions
             )
             or isinstance(msg.channel, discord.DMChannel)
+            or (pemilik_privat is not None and msg.author.id == pemilik_privat)
         )
 
         if not dipanggil:
@@ -2435,6 +2881,14 @@ async def on_message(msg):
 
             if command_low in ("!cuaca", "!waktu"):
                 await perintah_cuaca(msg)
+                return
+
+            if command_low == "!privat":
+                await perintah_privat(msg)
+                return
+
+            if command_low == "!tutup":
+                await perintah_tutup(msg)
                 return
 
             if command_low in ("!gambar", "!img") or command_low.startswith(("!gambar ", "!img ")):
